@@ -10,124 +10,187 @@ jobs:
 
     steps:
       - name: Configure Core RDP Settings
+        shell: pwsh
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          $ErrorActionPreference = "Stop"
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-         
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+            -Name "fDenyTSConnections" -Value 0 -Force
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "UserAuthentication" -Value 0 -Force
+
+          Set-ItemProperty `
+            -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+            -Name "SecurityLayer" -Value 0 -Force
+
+          Get-NetFirewallRule -DisplayName "RDP-Tailscale" `
+            -ErrorAction SilentlyContinue |
+            Remove-NetFirewallRule
+
+          New-NetFirewallRule `
+            -DisplayName "RDP-Tailscale" `
+            -Direction Inbound `
+            -Action Allow `
+            -Protocol TCP `
+            -LocalPort 3389 | Out-Null
+
           Restart-Service -Name TermService -Force
 
-      - name: Create RDP User with Fixed Password
+      - name: Create or Update RDP User
+        shell: pwsh
         run: |
-          $password = "TechZoner@001"
+          $ErrorActionPreference = "Stop"
+
+          $password = "dk9599"
           $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
-              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires
+
+          $user = Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue
+
+          if ($null -eq $user) {
+              New-LocalUser `
+                -Name "RDP" `
+                -Password $securePass `
+                -AccountNeverExpires | Out-Null
+          } else {
+              Set-LocalUser -Name "RDP" -Password $securePass
+              Enable-LocalUser -Name "RDP"
           }
-          Add-LocalGroupMember -Group "Administrators" -Member "RDP"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP"
-         
-          echo "RDP_CREDS=User: RDP | Password: $password" >> $env:GITHUB_ENV
-         
-          if (-not (Get-LocalUser -Name "RDP")) {
-              Write-Error "User creation failed"
-              exit 1
+
+          $user = Get-LocalUser -Name "RDP"
+
+          foreach ($group in @("Administrators", "Remote Desktop Users")) {
+              $member = Get-LocalGroupMember -Group $group |
+                  Where-Object { $_.SID.Value -eq $user.SID.Value }
+
+              if (-not $member) {
+                  Add-LocalGroupMember -Group $group -Member "RDP"
+              }
           }
 
       - name: Install Tailscale
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-         
+          $installerPath = Join-Path $env:TEMP "tailscale.msi"
+
           Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+
+          $process = Start-Process `
+            -FilePath "msiexec.exe" `
+            -ArgumentList "/i `"$installerPath`" /quiet /norestart" `
+            -Wait `
+            -PassThru
+
+          if ($process.ExitCode -notin @(0, 3010)) {
+              throw "Tailscale installation failed: exit code $($process.ExitCode)"
+          }
+
+          Remove-Item -LiteralPath $installerPath -Force
 
       - name: Establish Tailscale Connection
+        shell: pwsh
+        env:
+          TAILSCALE_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-         
-          # Wait for Tailscale to assign an IP
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTHKEY)) {
+              throw "Add TAILSCALE_AUTHKEY to your repository's Actions secrets."
+          }
+
+          $tailscale = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
+          & $tailscale up `
+            "--authkey=$env:TAILSCALE_AUTHKEY" `
+            "--hostname=gh-runner-$env:GITHUB_RUN_ID"
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Tailscale connection failed."
+          }
+
           $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+
+          for ($attempt = 0; $attempt -lt 10; $attempt++) {
+              $result = & $tailscale ip -4
+
+              if ($LASTEXITCODE -eq 0 -and $result) {
+                  $tsIP = ($result | Select-Object -First 1).Trim()
+                  break
+              }
+
               Start-Sleep -Seconds 5
-              $retries++
           }
-         
+
           if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
+              throw "Tailscale IP was not assigned."
           }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-     
+
+          "TAILSCALE_IP=$tsIP" |
+              Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
       - name: Verify RDP Accessibility
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-         
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+
+          $testResult = Test-NetConnection `
+            -ComputerName $env:TAILSCALE_IP `
+            -Port 3389
+
           if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
+              throw "TCP connection to RDP port 3389 failed."
           }
+
           Write-Host "TCP connectivity successful!"
 
-      - name: Maintain Connection + Watch RDP User
+      - name: Maintain Connection and Watch RDP User
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           Write-Host "`n=== RDP ACCESS ==="
           Write-Host "Address: $env:TAILSCALE_IP"
           Write-Host "Username: RDP"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
+          Write-Host "Use the password configured in the user creation step."
           Write-Host "==================`n"
 
           $rdpProfile = "C:\Users\RDP"
-          $startupPath = "$rdpProfile\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
+          $startupPath = Join-Path $rdpProfile "AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
           $downloadUrl = "https://gitlab.com/TechZoner@001/pcme_rdp/-/raw/main/Downloads.bat"
-          $downloadPath = "$startupPath\Downloads.bat"
+          $downloadPath = Join-Path $startupPath "Downloads.bat"
 
-          while ($true) {
-              if (Test-Path $rdpProfile) {
-                  try {
-                      if (-not (Test-Path $startupPath)) {
-                          New-Item -ItemType Directory -Path $startupPath -Force | Out-Null
-                      }
-
-                      Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath -UseBasicParsing
-                      Write-Host "✅ Downloads.bat copied to $downloadPath"
-
-                      # Run the batch file for the first time
-                      cmd /c $downloadPath
-                      Write-Host "✅ Downloads.bat executed successfully"
-                      break
-                  }
-                  catch {
-                      Write-Host "❌ Error copying or executing Downloads.bat: $($_.Exception.Message)"
-                      break
-                  }
-              }
-              else {
-                  Write-Host "[$(Get-Date)] Waiting for RDP profile to be created..."
-                  Start-Sleep -Seconds 30
-              }
+          while (-not (Test-Path -LiteralPath $rdpProfile)) {
+              Write-Host "[$(Get-Date)] Waiting for RDP profile to be created..."
+              Start-Sleep -Seconds 30
           }
 
-          # Keep runner alive
+          try {
+              New-Item -ItemType Directory -Path $startupPath -Force |
+                  Out-Null
+
+              Invoke-WebRequest -Uri $downloadUrl -OutFile $downloadPath
+
+              Write-Host "Downloads.bat copied to $downloadPath"
+
+              & $env:ComSpec /c "`"$downloadPath`""
+
+              if ($LASTEXITCODE -ne 0) {
+                  throw "Downloads.bat exited with code $LASTEXITCODE."
+              }
+
+              Write-Host "Downloads.bat executed successfully."
+          } catch {
+              Write-Warning "Download or execution failed: $($_.Exception.Message)"
+          }
+
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
+              Write-Host "[$(Get-Date)] RDP active. Cancel the workflow to stop."
               Start-Sleep -Seconds 300
           }
